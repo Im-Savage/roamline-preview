@@ -46,9 +46,223 @@ _flutter.loader.load({
     fontFallbackBaseUrl: "assets/fonts/fallback/",
   }
 });
-if ('serviceWorker' in navigator && window.isSecureContext) {
-  navigator.serviceWorker.register('city-worker.js').catch(() => {
-    // The native apps always include the pack. The browser preview can also
-    // run online when the host omits the optional generated offline worker.
+/* ROAMLINE_OFFLINE_PACK_BEGIN */
+(() => {
+  const expected = '1b1eb6a8cea9105661';
+  const pack = { phase: 'checking', done: 0, total: 0, prior: false };
+  const supported =
+    window.isSecureContext &&
+    'serviceWorker' in navigator &&
+    'caches' in window;
+  let registration,
+    saved = false,
+    failed = null,
+    serial = 0;
+  const observed = new WeakSet();
+  const emit = (phase, more = {}) => {
+    Object.assign(pack, { phase, done: 0, total: 0, prior: saved }, more);
+    window.dispatchEvent(new Event('roamline-pack-change'));
+  };
+  window.roamlinePackSnapshot = () => JSON.stringify(pack);
+  const worker = () => navigator.serviceWorker.controller;
+  const rpc = (w, action, timeout = 5000) =>
+    new Promise((resolve, reject) => {
+      const channel = new MessageChannel();
+      const timer = setTimeout(() => {
+        channel.port1.close();
+        reject(Error('worker timed out'));
+      }, timeout);
+      channel.port1.onmessage = (e) => {
+        clearTimeout(timer);
+        channel.port1.close();
+        resolve(e.data);
+      };
+      try {
+        w.postMessage({ app: 'roamline-pack', expected, action }, [
+          channel.port2,
+        ]);
+      } catch (error) {
+        clearTimeout(timer);
+        channel.port1.close();
+        reject(error);
+      }
+    });
+  async function inspect() {
+    const sequence = ++serial;
+    const active = worker();
+    if (!active) {
+      if (registration?.installing || registration?.waiting) {
+        if (pack.phase !== 'saving') emit('saving');
+      } else if (failed) emit('failed', { reason: failed });
+      else if (registration?.active?.state === 'activated') {
+        try {
+          const result = await rpc(registration.active, 'status');
+          if (sequence === serial && !worker())
+            emit(result.ready ? 'reopen' : 'failed', { reason: 'incomplete' });
+        } catch (_) {
+          if (sequence === serial && !worker())
+            emit('failed', { reason: 'check' });
+        }
+      }
+      return;
+    }
+    try {
+      const result = await rpc(active, 'status');
+      if (sequence !== serial) return;
+      saved = result.ready || result.prior;
+      if (result.ready && result.build !== expected) {
+        emit('update');
+        return;
+      }
+      if (registration?.installing && !failed) {
+        if (pack.phase !== 'saving') emit('saving');
+        return;
+      }
+      if (failed) {
+        emit('failed', { reason: failed });
+        return;
+      }
+      if (result.writing)
+        emit('saving', { done: result.done, total: result.total });
+      else if (result.ready) emit('ready');
+      else {
+        failed = result.reason || 'incomplete';
+        emit('failed', { reason: failed });
+      }
+    } catch (_) {
+      if (sequence === serial && !registration?.installing) {
+        saved = false;
+        emit('failed', { reason: 'check' });
+      }
+    }
+  }
+  function observe(w) {
+    if (!w || observed.has(w)) return;
+    observed.add(w);
+    if (w.state === 'installing') {
+      failed = null;
+      emit('saving');
+    }
+    w.addEventListener('statechange', () => {
+      if (
+        w.state === 'redundant' &&
+        w !== worker() &&
+        !registration?.installing
+      ) {
+        if (!failed) failed = 'download';
+        void inspect();
+      } else if (w.state === 'activated') {
+        failed = null;
+        void inspect();
+      }
+    });
+  }
+  let startPromise;
+  function connect(retry = false) {
+    if (startPromise) return startPromise;
+    startPromise = (async () => {
+      try {
+        const existing = await navigator.serviceWorker.getRegistration(
+          document.baseURI,
+        );
+        if (existing && worker()) {
+          registration = existing;
+          await inspect();
+        }
+        registration = await navigator.serviceWorker.register(
+          new URL('city-worker.js', document.baseURI),
+          { updateViaCache: 'none' },
+        );
+        if (!observed.has(registration)) {
+          observed.add(registration);
+          registration.addEventListener('updatefound', () =>
+            observe(registration.installing),
+          );
+        }
+        observe(registration.installing);
+        if (retry) {
+          // Re-evaluate an unsuccessful upgrade; a current worker can also repair evicted files.
+          if (worker() && !registration.installing) {
+            const state = await rpc(worker(), 'status').catch(() => null);
+            if (state && !state.ready) {
+              emit('saving');
+              const result = await rpc(worker(), 'repair', 120000);
+              if (!result.ok) throw Error('repair failed');
+            }
+          }
+          if (!registration.installing) await registration.update();
+          observe(registration.installing);
+        }
+        if (
+          !registration.installing &&
+          !registration.waiting &&
+          !registration.active
+        ) {
+          failed = 'download';
+          emit('failed', { reason: failed });
+        } else await inspect();
+      } catch (_) {
+        if (!retry && worker()) {
+          await inspect();
+          if (pack.phase === 'ready' || pack.phase === 'update') return;
+        }
+        failed = 'download';
+        emit('failed', { reason: failed });
+      }
+    })().finally(() => {
+      startPromise = null;
+    });
+    return startPromise;
+  }
+  window.roamlinePackRetry = () => {
+    if (pack.phase === 'update' || pack.phase === 'reopen') {
+      window.location.reload();
+      return;
+    }
+    if (!supported) return;
+    failed = null;
+    emit('saving');
+    void connect(true);
+  };
+  if (!supported) {
+    emit('unsupported');
+    return;
+  }
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    failed = null;
+    void inspect();
   });
-}
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    const msg = e.data;
+    if (
+      msg?.app !== 'roamline-pack' ||
+      e.source?.scriptURL !== new URL('city-worker.js', document.baseURI).href
+    )
+      return;
+    if (msg.phase === 'saving') {
+      failed = null;
+      emit('saving', { done: msg.done, total: msg.total });
+    } else if (msg.phase === 'failed') {
+      failed = msg.reason || 'download';
+      emit('failed', { reason: failed });
+    } else if (msg.phase === 'committed') {
+      failed = null;
+      void inspect();
+    }
+  });
+  window.addEventListener('pageshow', () => {
+    if (registration) void inspect();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && registration) void inspect();
+  });
+  window.addEventListener('offline', () => {
+    if (registration) void inspect();
+  });
+  window.addEventListener('online', () => {
+    if (registration) void inspect();
+  });
+  void connect();
+})();
+
+/* ROAMLINE_OFFLINE_PACK_END */
